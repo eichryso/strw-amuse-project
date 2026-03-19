@@ -3,11 +3,13 @@ General helper functions for AMUSE simulation.
 """
 
 import numpy as np
+import pandas as pd
 from amuse.community.seba.interface import SeBa
 from amuse.datamodel import Particle, Particles
 from amuse.units import constants, units
 from amuse.units.quantities import VectorQuantity
-
+from amuse.community.mesa_r2208.interface import MESA
+import time
 
 def make_triple_binary_system(
     masses,
@@ -227,11 +229,79 @@ def make_seba_stars(masses_msun, age):
     stars = Particles()
     for m in masses_msun:
         p = Particle(mass=m | units.MSun)
-        stars.add_particle(p)
+        stars.add_particle(p) 
     seba.particles.add_particles(stars)
     seba.evolve_model(age)
     return seba, seba.particles
 
+def mesa_evolve_with_retries(mesa_instance, age, max_retries=2, label=""):
+    success = False
+    attempt = 0
+    while not success and attempt < max_retries:
+        try:
+            mesa_instance.evolve_model(age)
+            success = True
+        except Exception as e:
+            print(f"MESA evolution failed on attempt {attempt+1} {label} age={age}")
+            print(f"Error: {e}")
+            attempt += 1
+            time.sleep(1)
+    if not success:
+        print(f"MESA evolution failed after {max_retries} attempts {label} age={age}")
+        mesa_instance.stop()
+        return False
+    return True
+
+def make_mesa_stars(masses_msun, age):
+    """
+    masses_msun: list of floats (Msun)
+    age: quantity with units (e.g. 3.5 | units.Myr)
+    returns: mesa, mesa.particles (Particles with .mass, .radius, etc.), df (structure of first star)
+    """
+    max_retries = 2
+    if all(m == masses_msun[0] for m in masses_msun):
+        single_mass = masses_msun[0]
+        # Evolve one star for structure
+        mesa_struct = MESA(version='2208')
+        star = Particle(mass=single_mass | units.MSun)
+        stars = Particles()
+        stars.add_particle(star)
+        mesa_struct.particles.add_particles(stars)
+        if not mesa_evolve_with_retries(mesa_struct, age, max_retries, label='(structure)'):
+            return None, None
+        r = mesa_struct.particles[0].get_radius_profile()
+        rhos = mesa_struct.particles[0].get_density_profile()
+        data = {'r': r.value_in(units.RSun), 'rho': rhos.value_in(units.g * units.cm**(-3))}
+        df_single = pd.DataFrame(data=data)
+        mesa_struct.stop()
+        # Now create a new MESA instance for the simulation with all stars
+        mesa = MESA(version='2208')
+        sim_stars = Particles()
+        for _ in masses_msun:
+            sim_stars.add_particle(Particle(mass=single_mass | units.MSun))
+        mesa.particles.add_particles(sim_stars)
+        if not mesa_evolve_with_retries(mesa, age, max_retries, label='(simulation)'):
+            return None, None
+        # Return a list of identical DataFrames, one per star
+        df_list = [df_single.copy() for _ in masses_msun]
+        return mesa, df_list
+    else:
+        mesa = MESA(version='2208')
+        stars = Particles()
+        for m in masses_msun:
+            p = Particle(mass=m | units.MSun)
+            stars.add_particle(p)
+        mesa.particles.add_particles(stars)
+        if not mesa_evolve_with_retries(mesa, age, max_retries, label='(simulation)'):
+            return None, None
+        # For each star, extract its structure profile as a DataFrame
+        df_list = []
+        for p in mesa.particles:
+            r = p.get_radius_profile()
+            rhos = p.get_density_profile()
+            data = {'r': r.value_in(units.RSun), 'rho': rhos.value_in(units.g * units.cm**(-3))}
+            df_list.append(pd.DataFrame(data=data))
+        return mesa, df_list
 
 def critical_velocity(masses, sep, ecc):
     """

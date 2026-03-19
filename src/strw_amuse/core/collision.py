@@ -23,6 +23,86 @@ from amuse.units import constants, nbody_system, units
 
 logger = logging.getLogger(__name__)
 
+def create_mesa_sph_star(df, n_particles=10000, u_value=None, pos_unit=units.AU):
+    """
+    Convert a MESA radius/density profile DataFrame to a set of SPH particles.
+
+    Parameters
+    ----------
+    df : pandas.DataFrame
+        Must have columns 'r' (radius in Rsun) and 'rho' (density in g/cm^3).
+    n_particles : int
+        Number of SPH particles to generate.
+    u_value : float or None
+        Internal energy per unit mass (optional, not used in logic here).
+    pos_unit : AMUSE unit
+        Unit for output positions (optional, not used in logic here).
+
+    Returns
+    -------
+    sph_particles : amuse.datamodel.Particles
+        SPH particles with mass, position, and radius.
+    """
+    # Convert to AMUSE units
+    r_profile = df['r'].values | units.RSun
+    rho_profile = df['rho'].values | (units.g / units.cm**3)
+
+    # Compute shell volumes and masses
+    shell_edges = np.concatenate(([0], r_profile.value_in(units.RSun)))
+    shell_edges = shell_edges | units.RSun
+    shell_volumes = (4/3) * np.pi * (shell_edges[1:]**3 - shell_edges[:-1]**3)
+    shell_masses = (rho_profile * shell_volumes).as_quantity_in(units.MSun)
+
+    # Assign SPH particles to shells proportional to shell mass
+    n_shells = len(shell_masses)
+    shell_probs = shell_masses.value_in(units.MSun) / shell_masses.sum().value_in(units.MSun)
+    n_particles_per_shell = np.random.multinomial(n_particles, shell_probs)
+
+    # Generate SPH particles
+    sph_particles = Particles()
+    for i in range(n_shells):
+        n_part = n_particles_per_shell[i]
+        if n_part == 0:
+            continue
+        # Random radii within shell
+        r_inner = shell_edges[i].value_in(units.RSun)
+        r_outer = shell_edges[i+1].value_in(units.RSun)
+        rand_radii = ((np.random.uniform(r_inner**3, r_outer**3, n_part))**(1/3)) | units.RSun
+
+        # Random directions
+        phi = np.random.uniform(0, 2*np.pi, n_part)
+        costheta = np.random.uniform(-1, 1, n_part)
+        theta = np.arccos(costheta)
+
+        x = rand_radii * np.sin(theta) * np.cos(phi)
+        y = rand_radii * np.sin(theta) * np.sin(phi)
+        z = rand_radii * np.cos(theta)
+
+        # Assign mass per particle in this shell
+        mass_per_particle = shell_masses[i] / float(n_part)  # ensure scalar Quantity
+
+        part = Particles(n_part)
+        part.x = x
+        part.y = y
+        part.z = z
+        part.mass = mass_per_particle  # AMUSE will broadcast scalar Quantity
+        sph_particles.add_particles(part)
+
+    # Ensure velocity attributes exist
+    sph_particles.vx = 0.0 | units.kms
+    sph_particles.vy = 0.0 | units.kms
+    sph_particles.vz = 0.0 | units.kms
+    # Ensure internal energy attribute exists (required by Fi)
+    if u_value is None:
+        # virial-ish estimate: u ~ 0.2 * G M / R  (units J/kg)
+        # Estimate total mass and radius from the profile
+        total_mass = sph_particles.total_mass()
+        max_radius = sph_particles.position.lengths().max()
+        u_est = 0.2 * (constants.G * total_mass / max_radius)
+        sph_particles.u = u_est
+    else:
+        sph_particles.u = u_value
+    return sph_particles
 
 def create_sph_star(mass, radius, n_particles=10000, u_value=None, pos_unit=units.AU):
     """
@@ -74,39 +154,42 @@ def create_sph_star(mass, radius, n_particles=10000, u_value=None, pos_unit=unit
     return sph
 
 
-def make_sph_from_two_stars(stars, n_sph_per_star=100, u_value=None, pos_unit=units.AU):
-    if len(stars) != 2:
-        raise ValueError("Expect exactly two stars")
+def make_sph_from_two_stars(df1,df2, s1, s2, n_sph_per_star=100, u_value=None, pos_unit=units.AU):
+    # df1, df2: MESA structure DataFrames for each star
+    # s1, s2: AMUSE Particles with .position and .velocity
 
-    s1, s2 = stars[0], stars[1]
-
-    sph1 = create_sph_star(
-        s1.mass,
-        s1.radius,
+    sph1 = create_mesa_sph_star(
+        df1,
         n_particles=n_sph_per_star,
         u_value=u_value,
         pos_unit=pos_unit,
     )
-    sph2 = create_sph_star(
-        s2.mass,
-        s2.radius,
+    sph2 = create_mesa_sph_star(
+        df2,
         n_particles=n_sph_per_star,
         u_value=u_value,
         pos_unit=pos_unit,
     )
 
-    # shift to absolute positions <<- ATTENTION
-    # - Check if your instance of Particles are fully initialized AMUSE obj
-    sph1.position += s1.position.in_(pos_unit)
-    sph2.position += s2.position.in_(pos_unit)
+    # Shift to absolute positions
+    sph1.x += s1.x.in_(pos_unit)
+    sph1.y += s1.y.in_(pos_unit)
+    sph1.z += s1.z.in_(pos_unit)
+    sph2.x += s2.x.in_(pos_unit)
+    sph2.y += s2.y.in_(pos_unit)
+    sph2.z += s2.z.in_(pos_unit)
 
-    sph1.velocity += s1.velocity
-    sph2.velocity += s2.velocity
+    # Shift velocities
+    sph1.vx += s1.vx
+    sph1.vy += s1.vy
+    sph1.vz += s1.vz
+    sph2.vx += s2.vx
+    sph2.vy += s2.vy
+    sph2.vz += s2.vz
 
     gas = Particles()
     gas.add_particles(sph1)
     gas.add_particles(sph2)
-
     return gas
 
 
@@ -140,7 +223,7 @@ def run_fi_collision(gas, t_end=0.1 | units.yr, min_mass=1e-6 | units.MSun, run_
     # --- Run Fi ---
     hydro = Fi(converter)
     hydro.gas_particles.add_particles(gas)
-    hydro.parameters.timestep = 0.01 | units.yr
+    hydro.parameters.timestep = 0.001 | units.yr
     hydro.parameters.verbosity = 2
 
     try:
@@ -213,49 +296,61 @@ def run_fi_collision(gas, t_end=0.1 | units.yr, min_mass=1e-6 | units.MSun, run_
     return gas_out, omega, v_mag
 
 
-def collision(key_i, key_j, n_collision, gravity, seba, key_map, t, age, run_label=""):
+def collision(df, key_i, key_j, n_collision, gravity, mesa, key_map, t, age, run_label=""):
     """
     Handle a single stellar collision using Fi SPH and produce a bound remnant.
     The remnant **replaces one of the colliding particles** in gravity.particles
     to preserve pre/post collision continuity.
     """
+    # Ensure recent_pairs is initialized as a set
+    if not hasattr(collision, "recent_pairs"):
+        collision.recent_pairs = set()
     try:
         # --- fetch particles by key ---
         p_i = next((p for p in gravity.particles if p.key == key_i), None)
         p_j = next((p for p in gravity.particles if p.key == key_j), None)
 
         if p_i is None or p_j is None:
-            # logger.warning("Collision aborted: keys %s,%s not found.", key_i, key_j)
-            return False, None
+            return False, None, None, None
+
+        # Prevent repeated collisions between the same pair
+        pair = tuple(sorted((key_i, key_j)))
+        if pair in collision.recent_pairs:
+            print(f"Skipping repeated collision between {key_i} and {key_j}")
+            return False, None, None, None
+        if len(collision.recent_pairs) > 100:
+            collision.recent_pairs.pop()
+        collision.recent_pairs.add(pair)
 
         # Build SPH initial conditions
         colliders = Particles()
         colliders.add_particle(p_i.copy())
         colliders.add_particle(p_j.copy())
-        sph = make_sph_from_two_stars(colliders, n_sph_per_star=1000)
+        print(f"Creating SPH initial conditions from colliders: {key_i}, {key_j}")
+        # Map key to df index via mesa.particles
+        try:
+            idx_i = list(mesa.particles).index(key_map[key_i])
+            idx_j = list(mesa.particles).index(key_map[key_j])
+        except Exception as e:
+            print(f"Could not map key to df index: {e}")
+            return False, None, None, None
+        df1 = df[idx_i]
+        df2 = df[idx_j]
 
-        # --- Pre-collision COM and velocity ---
+        sph = make_sph_from_two_stars(df1, df2, p_i, p_j, n_sph_per_star=500)
+
         pre_com_pos = (p_i.mass * p_i.position + p_j.mass * p_j.position) / (p_i.mass + p_j.mass)
         pre_com_vel = (p_i.mass * p_i.velocity + p_j.mass * p_j.velocity) / (p_i.mass + p_j.mass)
 
-        # Center SPH <<- ATTENTION
         sph.position -= sph.center_of_mass()
         sph.velocity -= sph.center_of_mass_velocity()
 
-        # Save SPH initial state
-        # final_filename = os.path.join(
-        #     OUTPUT_DIR_COLLISIONS,
-        #     f"collision_{n_collision}_sph_input_{run_label}.amuse",
-        # )
-        # write_set_to_file(sph, final_filename, "amuse", overwrite_file=True)
-
-        # Run Fi
+        print("Running Fi collision simulation...")
         gas_out, spin, v_mag = run_fi_collision(
             sph, t_end=0.1 | units.yr, run_label=f"{run_label}_collision{n_collision}"
         )
-        # logger.info("Fi collision done")
+        print("Fi collision simulation completed.")
 
-        # --- Bound particle selection ---
         r = gas_out.position - gas_out.center_of_mass()
         v = gas_out.velocity - gas_out.center_of_mass_velocity()
         r_mag = r.lengths()
@@ -265,84 +360,72 @@ def collision(key_i, key_j, n_collision, gravity, seba, key_map, t, age, run_lab
         bound_mask = e_spec.value_in(units.m**2 / units.s**2) < 0.0
 
         if not np.any(bound_mask):
-            # logger.warning("No bound particles found: destructive collision")
-            return remove_colliders(gravity, seba, key_map, [key_i, key_j])
+            # Destructive: remove both colliders
+            remove_colliders(gravity, mesa, key_map, [key_i, key_j])
+            return False, None, None, None
 
         bound_particles = gas_out[bound_mask]
+        if len(bound_particles) == 0:
+            print("No bound particles after collision: destructive event.")
+            remove_colliders(gravity, mesa, key_map, [key_i, key_j])
+            return False, None, None, None
         m_bound = bound_particles.total_mass()
 
-        # --- Compute remnant radius from SPH ---
         r_rel = bound_particles.position - bound_particles.center_of_mass()
         r_mag = r_rel.lengths()
-
         sorted_indices = np.argsort(r_mag.value_in(units.RSun))
         sorted_r = r_mag[sorted_indices]
         sorted_masses = bound_particles.mass[sorted_indices]
-
         cum_mass = np.cumsum(sorted_masses.value_in(units.MSun))
         target_mass = 0.5 * m_bound.value_in(units.MSun)
-
         idx_radius = np.searchsorted(cum_mass, target_mass)
+        if idx_radius >= len(sorted_r):
+            idx_radius = len(sorted_r) - 1
         remnant_radius = sorted_r[idx_radius]
 
-        # --- Very small remnant → destructive ---
         if m_bound <= (5 | units.MSun):
-            # logger.warning("Very small remnant mass; destructive collision")
-            return remove_colliders(gravity, seba, key_map, [key_i, key_j])
+            print(f"Remnant mass {float(m_bound.in_(units.MSun)):.2f} Msun below threshold: destructive event.")
+            # Destructive: remove both colliders
+            remove_colliders(gravity, mesa, key_map, [key_i, key_j])
+            return False, None, None, None
 
-        # --- Compute remnant velocity preserving SPH internal motion ---
+        # Bound remnant: update p_i, remove p_j only
         sph_com_vel_before_shift = gas_out.center_of_mass_velocity()
         remnant_vel = pre_com_vel + (
             bound_particles.center_of_mass_velocity() - sph_com_vel_before_shift
         )
 
-        # --- Replace p_i with remnant properties ---
-        # Compute remnant properties
         remnant_mass = m_bound
-        remnant_radius = remnant_radius  # <<-ATTENTION self assignment of var
         remnant_pos = pre_com_pos
         remnant_vel = pre_com_vel + (
             bound_particles.center_of_mass_velocity() - gas_out.center_of_mass_velocity()
         )
 
-        # Overwrite p_i with remnant
         p_i.mass = remnant_mass
         p_i.radius = remnant_radius
         p_i.position = remnant_pos
         p_i.velocity = remnant_vel
 
-        # Remove p_j only
         gravity.particles.remove_particle(p_j)
         gravity.recommit_particles()
 
-        # Update SEBA
         remnant_seba = Particle()
         remnant_seba.mass = remnant_mass
         remnant_seba.radius = remnant_radius
         remnant_seba.age = age + t
-        seba.particles.add_particle(remnant_seba)
-        seba.recommit_particles()
-
-        # Update key_map
+        mesa.particles.add_particle(remnant_seba)
+        mesa.recommit_particles()
         key_map[p_i.key] = remnant_seba
 
-        # logger.info(
-        #     "Collision %d finished: remnant = %.2f Msun (replacing %s, removed %s)",
-        #     n_collision,
-        #     m_bound.value_in(units.MSun),
-        #     key_i,
-        #     key_j,
-        # )
-
         return True, p_i, spin, v_mag
+    except Exception as e:
+        import traceback
+        print(f"Exception in collision: {e}")
+        traceback.print_exc()
+        return False, None, None, None
 
-    except Exception:
-        # Log full traceback for debugging; do not silently swallow exceptions
-        # logger.exception("Collision handling failed for keys %s,%s", key_i, key_j)
-        return False, None, None
 
-
-def remove_colliders(gravity, seba, key_map, keys):
+def remove_colliders(gravity, mesa, key_map, keys):
     """
     Remove colliders from gravity and SEBA by particle keys.
     Only removes particles if they exist.
@@ -366,17 +449,17 @@ def remove_colliders(gravity, seba, key_map, keys):
     to_remove_seba = Particles()
     for k in keys:
         s = key_map.get(k, None)
-        if s is not None and s in seba.particles:
+        if s is not None and s in mesa.particles:
             to_remove_seba.add_particle(s)
             key_map.pop(k, None)
         else:
             # fallback
-            s = next((s for s in seba.particles if getattr(s, "key", None) == k), None)
+            s = next((s for s in mesa.particles if getattr(s, "key", None) == k), None)
             if s is not None:
                 to_remove_seba.add_particle(s)
                 key_map.pop(k, None)
     if len(to_remove_seba) > 0:
-        seba.particles.remove_particles(to_remove_seba)
-        seba.recommit_particles()
+        mesa.particles.remove_particles(to_remove_seba)
+        mesa.recommit_particles()
 
     return True, removed_keys

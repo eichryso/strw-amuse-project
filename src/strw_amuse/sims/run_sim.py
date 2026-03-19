@@ -13,6 +13,7 @@ from amuse.units import nbody_system, units
 
 from ..core.collision import collision
 from ..core.helpers import (
+    make_mesa_stars,
     make_seba_stars,
     make_triple_binary_system,
     transformation_to_cartesian,
@@ -51,7 +52,7 @@ def run_6_body_simulation(
     run_label,
     masses=None,
     centers=None,
-    age=3.5,
+    age=0.5,
 ):
     """
     Run a full 6-body simulation
@@ -107,7 +108,15 @@ def run_6_body_simulation(
     # --------------------------
     # Stellar evolution setup
     # --------------------------
-    seba, seba_particles = make_seba_stars(masses, target_age)
+    mesa, df = make_mesa_stars(masses, target_age)
+    # Check mesa and mesa.particles validity
+    if mesa is None or not hasattr(mesa, 'particles') or len(mesa.particles) == 0:
+        raise RuntimeError(f"make_mesa_stars failed: mesa or mesa.particles is invalid or empty.\nInput masses: {masses}, target_age: {target_age}")
+    # Check that 'mass' and 'radius' attributes exist
+    required_attrs = ['mass', 'radius']
+    for attr in required_attrs:
+        if not all(hasattr(p, attr) for p in mesa.particles):
+            raise RuntimeError(f"make_mesa_stars: Not all particles have attribute '{attr}'.\nParticles: {mesa.particles}")
 
     grav_particles = make_triple_binary_system(
         masses=masses,
@@ -129,14 +138,14 @@ def run_6_body_simulation(
     gravity = ph4(converter)
     gravity.particles.add_particles(grav_particles)
 
-    key_map = {g.key: s for g, s in zip(gravity.particles, seba.particles)}
+    key_map = {g.key: s for g, s in zip(gravity.particles, mesa.particles)}
 
-    for g, s in zip(gravity.particles, seba.particles):
+    for g, s in zip(gravity.particles, mesa.particles):
         g.mass = s.mass
         g.radius = s.radius
 
     start = time.time()
-    max_time = 1800
+    max_time = 5400
     gravity.stopping_conditions.collision_detection.enable()
 
     collision_history = []
@@ -156,7 +165,7 @@ def run_6_body_simulation(
             break
         t += dt
         gravity.evolve_model(t)
-        seba.evolve_model(target_age + t)
+        mesa.evolve_model(target_age + t)
 
         # Save pre-collision snapshot
         pre_snapshot = gravity.particles.copy()
@@ -170,6 +179,7 @@ def run_6_body_simulation(
             p1 = sc.particles(0)[0]
             p2 = sc.particles(1)[0]
             key_i, key_j = p1.key, p2.key
+            # mass of first collider
 
             # logger.info(
             #     """
@@ -179,9 +189,9 @@ def run_6_body_simulation(
             #     key_i,
             #     key_j,
             # )
-
-            success, remnant, spin, v_magnitude = collision(
-                key_i, key_j, n_collision, gravity, seba, key_map, t, target_age, run_label
+            print("Collision detected at t=%.1f yr" % t.value_in(units.yr))
+            success, remnant, spin, v_magnitude = collision(df,
+                key_i, key_j, n_collision, gravity, mesa, key_map, t, target_age, run_label
             )
             if success:
                 spin_remnant = spin
@@ -237,7 +247,7 @@ def run_6_body_simulation(
                     # finalize and exit returning outcome
                     final_particles = gravity.particles.copy()
                     gravity.stop()
-                    seba.stop()
+                    mesa.stop()
                     outcome = outcomes(
                         initial_particles,
                         final_particles,
@@ -284,7 +294,7 @@ def run_6_body_simulation(
                 # )
                 final_particles = gravity.particles.copy()
                 gravity.stop()
-                seba.stop()
+                mesa.stop()
                 outcome = outcomes(
                     initial_particles,
                     final_particles,
@@ -339,7 +349,7 @@ def run_6_body_simulation(
                     # )
                     final_particles = gravity.particles.copy()
                     gravity.stop()
-                    seba.stop()
+                    mesa.stop()
                     outcome = outcomes(
                         initial_particles,
                         final_particles,
@@ -359,7 +369,7 @@ def run_6_body_simulation(
     # ---- END OF SIMULATION: normal termination ----
     final_particles = gravity.particles.copy()
     gravity.stop()
-    seba.stop()
+    mesa.stop()
     outcome = outcomes(
         initial_particles,
         final_particles,
